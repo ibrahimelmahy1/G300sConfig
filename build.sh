@@ -31,6 +31,7 @@ echo "Building ${APP_BUNDLE} for ${TARGET_ARCH}..."
 
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
+cp AppIcon.icns "${RESOURCES_DIR}/"
 
 swiftc \
   -O \
@@ -40,6 +41,7 @@ swiftc \
   -framework SwiftUI \
   -framework AppKit \
   -framework IOKit \
+  -framework ServiceManagement \
   -framework Foundation \
   -framework UniformTypeIdentifiers \
   "${SRC_FILE}" \
@@ -58,6 +60,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
   <string>${APP_NAME}</string>
   <key>CFBundleExecutable</key>
   <string>${APP_NAME}</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>${BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>

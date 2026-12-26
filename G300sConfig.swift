@@ -10,6 +10,7 @@ import Foundation
 import IOKit
 import IOKit.hid
 import SwiftUI
+import ServiceManagement
 import UniformTypeIdentifiers
 
 // MARK: - Language
@@ -843,6 +844,9 @@ struct StatusMessage {
 
 @MainActor
 final class G300sViewModel: ObservableObject {
+    /// One instance, so the mouse is driven even when no window is open.
+    static let shared = G300sViewModel()
+
     @Published var profiles: [G300sProfile] = []
     @Published var savedProfiles: [G300sProfile] = []
     @Published var savedRawReports: [UInt8: [UInt8]] = [:]
@@ -1087,6 +1091,7 @@ final class G300sViewModel: ObservableObject {
                     kind: .success,
                     text: L("تم الاتصال بالماوس G300s وقراءة الأوضاع الثلاثة. \(backupNote)", "Connected to the G300s and read all three modes. \(backupNote)")
                 )
+                self.cycleEnabled = UserDefaults.standard.bool(forKey: "cycleEnabled")
             } catch {
                 self.isConnected = false
                 self.transport = nil
@@ -1455,50 +1460,6 @@ final class G300sViewModel: ObservableObject {
     }
 }
 
-// MARK: - Window Close Guard
-
-final class WindowCloseDelegate: NSObject, NSWindowDelegate {
-    weak var viewModel: G300sViewModel?
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard let vm = viewModel else { return true }
-        let hasUnsaved = MainActor.assumeIsolated { vm.anyUnsavedChanges }
-        guard hasUnsaved else { return true }
-
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = L("توجد تعديلات غير محفوظة", "You have unsaved changes")
-        alert.informativeText = L("لديك تعديلات لم تُحفظ على الماوس بعد. هل تريد إغلاق التطبيق وتجاهلها؟", "Some changes are not saved to the mouse yet. Close the app and discard them?")
-        alert.addButton(withTitle: L("إلغاء", "Cancel"))
-        alert.addButton(withTitle: L("تجاهل وإغلاق", "Discard and close"))
-        let response = alert.runModal()
-        return response == .alertSecondButtonReturn
-    }
-}
-
-struct WindowAccessor: NSViewRepresentable {
-    let viewModel: G300sViewModel
-    let delegate: WindowCloseDelegate
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async {
-            if let window = view.window {
-                delegate.viewModel = viewModel
-                window.delegate = delegate
-            }
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        delegate.viewModel = viewModel
-        if let window = nsView.window, window.delegate !== delegate {
-            window.delegate = delegate
-        }
-    }
-}
-
 // MARK: - SwiftUI Views
 
 @MainActor
@@ -1620,7 +1581,6 @@ struct SectionHeader: View {
 
 struct ContentView: View {
     @ObservedObject var vm: G300sViewModel
-    let closeDelegate: WindowCloseDelegate
 
     // @StateObject instead of @State: the SwiftUI macro plugin is not available
     // when building with the Command Line Tools only.
@@ -1656,7 +1616,6 @@ struct ContentView: View {
         .frame(minWidth: 1000, minHeight: 680)
         .background(Theme.bg)
         .tint(Theme.accent)
-        .background(WindowAccessor(viewModel: vm, delegate: closeDelegate))
         .onAppear {
             if !vm.isConnected && !vm.isBusy {
                 vm.connectRealMouse()
@@ -1885,7 +1844,11 @@ struct ContentView: View {
                 Spacer()
                 Segments(items: [(value: false, label: L("لون ثابت", "Solid")),
                                  (value: true, label: L("ألوان متغيرة", "Changing"))],
-                         selection: $vm.cycleEnabled)
+                         // Saved only on a user tap: reconnect and restore also switch it off.
+                         selection: Binding(get: { vm.cycleEnabled }, set: {
+                             vm.cycleEnabled = $0
+                             UserDefaults.standard.set($0, forKey: "cycleEnabled")
+                         }))
                     .frame(width: 210)
             }
 
@@ -2447,18 +2410,17 @@ enum SelfTest {
 // MARK: - App Entry Point
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let closeDelegate = WindowCloseDelegate()
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
         NSApp.activate()
+        MainActor.assumeIsolated {
+            let vm = G300sViewModel.shared
+            if !vm.isConnected && !vm.isBusy { vm.connectRealMouse() }
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let vm = closeDelegate.viewModel else { return .terminateNow }
-        // Avoid double-prompting when quitting via closing the last window (windowShouldClose already confirmed).
-        let hasVisibleWindow = sender.windows.contains { $0.isVisible }
-        guard hasVisibleWindow else { return .terminateNow }
+        let vm = MainActor.assumeIsolated { G300sViewModel.shared }
 
         let hasUnsaved = MainActor.assumeIsolated { vm.anyUnsavedChanges }
         guard hasUnsaved else { return .terminateNow }
@@ -2472,24 +2434,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
     }
 
+    /// Closing the window leaves the app in the menu bar, so timed lighting goes on.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        // Keep running in the Dock while timed lighting is on.
-        MainActor.assumeIsolated { !(closeDelegate.viewModel?.cycleEnabled ?? false) }
+        false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
-            if let vm = closeDelegate.viewModel, vm.cycleEnabled {
-                vm.restoreColors(waitUntilDone: true)
-            }
+            let vm = G300sViewModel.shared
+            if vm.cycleEnabled { vm.restoreColors(waitUntilDone: true) }
         }
+    }
+}
+
+// MARK: - Menu Bar
+
+struct MenuBarContent: View {
+    @ObservedObject var vm: G300sViewModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button(L("فتح البرنامج", "Open window")) {
+            openWindow(id: "main")
+            NSApp.activate()
+        }
+        Toggle(L("ألوان متغيرة", "Changing colours"), isOn: Binding(get: { vm.cycleEnabled }, set: {
+            vm.cycleEnabled = $0
+            UserDefaults.standard.set($0, forKey: "cycleEnabled")
+        }))
+        .disabled(!vm.isConnected)
+        Toggle(L("التشغيل مع بدء الجهاز", "Open at login"), isOn: Binding(
+            get: { SMAppService.mainApp.status == .enabled },
+            set: { on in
+                do {
+                    if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                } catch {
+                    vm.status = StatusMessage(kind: .error, text: error.localizedDescription)
+                    openWindow(id: "main")
+                }
+            }))
+        Divider()
+        Button(L("إنهاء", "Quit")) { NSApp.terminate(nil) }
     }
 }
 
 @main
 struct G300sConfigApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var viewModel = G300sViewModel()
+    @StateObject private var viewModel = G300sViewModel.shared
 
     init() {
         if CommandLine.arguments.contains("--selftest") {
@@ -2500,11 +2492,15 @@ struct G300sConfigApp: App {
 
     var body: some Scene {
         Window("G300s Config", id: "main") {
-            ContentView(vm: viewModel, closeDelegate: appDelegate.closeDelegate)
+            ContentView(vm: viewModel)
                 .environment(\.layoutDirection, viewModel.language == "en" ? .leftToRight : .rightToLeft)
                 .environment(\.locale, Locale(identifier: viewModel.language == "en" ? "en_US" : "ar_EG"))
                 .preferredColorScheme(viewModel.theme == "day" ? .light : .dark)
         }
         .defaultSize(width: 1080, height: 820)
+
+        MenuBarExtra("G300s Config", systemImage: "computermouse.fill") {
+            MenuBarContent(vm: viewModel)
+        }
     }
 }
